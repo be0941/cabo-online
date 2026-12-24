@@ -8,6 +8,13 @@ function getCardAction(value) {
   return null;
 }
 
+function getActionLabel(action) {
+  if (action === "Peek") return "Peek (eigene Karte anschauen)";
+  if (action === "Spy") return "Spy (gegnerische Karte anschauen)";
+  if (action === "Swap") return "Swap (Karten blind tauschen)";
+  return action;
+}
+
 function createDeck() {
   const deck = [];
   let id = 1;
@@ -169,7 +176,7 @@ function showTempReveal(targetId, index, value, action) {
     timer: setTimeout(() => {
       tempReveal = null;
       render();
-    }, 3000),
+    }, 4500),
   };
   render();
 }
@@ -310,7 +317,6 @@ function finishRound() {
     }
   });
 
-  // Startspieler nächste Runde
   if (winners.length === 1) {
     state.lastStarterId = winners[0];
   } else {
@@ -401,11 +407,32 @@ function processAction(playerId, action) {
     return;
   }
 
-  // Gezogene Karte vom Nachziehstapel abwerfen
+  // Gezogene Karte abwerfen (bei Aktionskarte automatisch Aktion starten!)
   if (action.type === "DISCARD_DRAWN" && state.turnStep === "after_deck" && state.drawnCard) {
     const dropped = state.drawnCard;
     state.discard.push(dropped);
+    state.drawnCard = null;
+
+    if (dropped.action) {
+      if (dropped.action === "Peek") state.turnStep = "action_peek";
+      if (dropped.action === "Spy") state.turnStep = "action_spy";
+      if (dropped.action === "Swap") state.turnStep = "action_swap_own";
+      addLog(`${player.name} wirft eine ${dropped.value} ab und kann ${dropped.action} nutzen.`);
+      broadcastState();
+      return;
+    }
+
     addLog(`${player.name} wirft eine ${dropped.value} ab.`);
+    endTurn();
+    return;
+  }
+
+  // Aktion überspringen
+  if (
+    action.type === "SKIP_ACTION" &&
+    (state.turnStep === "action_peek" || state.turnStep === "action_spy" || state.turnStep === "action_swap_own")
+  ) {
+    addLog(`${player.name} verzichtet auf die Kartenaktion.`);
     endTurn();
     return;
   }
@@ -419,7 +446,6 @@ function processAction(playerId, action) {
     const allEqual = values.every((v) => v === values[0]);
 
     if (indices.length > 1 && !allEqual) {
-      // Strafregel: nicht gleich -> aufgedeckt & wieder verdeckt, gezogene Karte abwerfen
       state.discard.push(state.drawnCard);
       addLog(`${player.name} versucht ${indices.length} Karten zu ersetzen – nicht gleich! Gezogene Karte abgeworfen.`);
       endTurn();
@@ -436,15 +462,16 @@ function processAction(playerId, action) {
     return;
   }
 
-  // Kartenaktion starten
+  // Kartenaktion explizit starten
   if (action.type === "START_ACTION" && state.turnStep === "after_deck" && state.drawnCard?.action) {
     const act = state.drawnCard.action;
+    const val = state.drawnCard.value;
     state.discard.push(state.drawnCard);
     state.drawnCard = null;
     if (act === "Peek") state.turnStep = "action_peek";
     if (act === "Spy") state.turnStep = "action_spy";
     if (act === "Swap") state.turnStep = "action_swap_own";
-    addLog(`${player.name} nutzt die Aktion: ${act}.`);
+    addLog(`${player.name} wirft eine ${val} ab und nutzt ${act}.`);
     broadcastState();
     return;
   }
@@ -454,6 +481,7 @@ function processAction(playerId, action) {
     const card = player.cards[action.index];
     if (!card) return;
     sendPrivateReveal(playerId, playerId, action.index, card);
+    addLog(`${player.name} schaut sich eine eigene Karte an.`);
     endTurn();
     return;
   }
@@ -463,6 +491,7 @@ function processAction(playerId, action) {
     const target = state.players.find((p) => p.id === action.targetId);
     if (!target || target.id === playerId || !target.cards[action.index]) return;
     sendPrivateReveal(playerId, target.id, action.index, target.cards[action.index]);
+    addLog(`${player.name} spioniert eine Karte von ${target.name}.`);
     endTurn();
     return;
   }
@@ -524,7 +553,7 @@ function broadcastState() {
 }
 
 // =========================================
-// UI RENDERN (mit Kartenbildern)
+// UI RENDERN
 // =========================================
 function renderCardEl(card, opts = {}) {
   const el = document.createElement("div");
@@ -534,7 +563,13 @@ function renderCardEl(card, opts = {}) {
   }
   const revealed = opts.revealValue !== undefined;
   const isFace = !card.hidden || revealed;
-  el.className = `card ${isFace ? "face" : "back"}${opts.small ? " small" : ""}${opts.clickable ? " clickable" : ""}${opts.selected ? " selected" : ""}`;
+  const classes = ["card", isFace ? "face" : "back"];
+  if (opts.small) classes.push("small");
+  if (opts.clickable) classes.push("clickable");
+  if (opts.hint) classes.push("hint-target");
+  if (opts.selected) classes.push("selected");
+  if (revealed) classes.push("revealed-temp");
+  el.className = classes.join(" ");
 
   if (isFace) {
     const val = revealed ? opts.revealValue : card.value;
@@ -554,11 +589,7 @@ function render() {
     $("lobby-view").classList.remove("hidden");
     $("game-view").classList.add("hidden");
     $("player-list").innerHTML = viewState.players.map((p) => `<li>${p.name}</li>`).join("");
-    if (isHost && viewState.players.length >= 2) {
-      $("btn-start").classList.remove("hidden");
-    } else {
-      $("btn-start").classList.add("hidden");
-    }
+    $("btn-start").classList.toggle("hidden", !(isHost && viewState.players.length >= 2));
     return;
   }
 
@@ -568,41 +599,72 @@ function render() {
   const me = viewState.players.find((p) => p.id === myId);
   const current = viewState.players.find((p) => p.id === viewState.turnPlayerId);
   const isMyTurn = current?.id === myId;
+  const banner = $("turn-banner");
+  const myAreaBox = document.querySelector(".my-area");
 
-  // Statuszeile
+  // Statuszeile mit klaren Schritt-Hinweisen
+  banner.classList.remove("my-turn");
+  myAreaBox.classList.remove("active-turn");
+
   if (viewState.phase === "peek") {
-    $("turn-banner").textContent =
-      me.peekedCount < 2
-        ? `Runde ${viewState.roundNumber}: Klicke ${2 - me.peekedCount} eigene Karte(n) zum Anschauen an.`
-        : "Warte, bis alle 2 Karten angeschaut haben...";
+    if (me.peekedCount < 2) {
+      banner.textContent = `Runde ${viewState.roundNumber}: Klicke noch ${2 - me.peekedCount} eigene Karte(n) zum Anschauen an.`;
+      banner.classList.add("my-turn");
+    } else {
+      banner.textContent = "Warte, bis alle 2 Karten angeschaut haben...";
+    }
   } else if (viewState.phase === "round_end") {
-    $("turn-banner").textContent = viewState.gameOver ? "Spiel beendet!" : `Runde ${viewState.roundNumber} beendet!`;
+    banner.textContent = viewState.gameOver ? "Spiel beendet!" : `Runde ${viewState.roundNumber} beendet!`;
     $("btn-next-round").classList.toggle("hidden", !isHost || viewState.gameOver);
   } else {
-    const caboNote = viewState.caboCallerId ? " (CABO wurde angesagt!)" : "";
-    $("turn-banner").textContent = (isMyTurn ? "Du bist dran!" : `${current?.name} ist dran.`) + caboNote;
     $("btn-next-round").classList.add("hidden");
+    const caboNote = viewState.caboCallerId ? " (Letzte Runde nach CABO!)" : "";
+
+    if (isMyTurn) {
+      banner.classList.add("my-turn");
+      myAreaBox.classList.add("active-turn");
+      if (viewState.turnStep === "choose") {
+        banner.textContent = `Du bist dran: Ziehe vom Stapel, nimm die Ablage oder sag CABO.${caboNote}`;
+      } else if (viewState.turnStep === "after_deck") {
+        banner.textContent = viewState.drawnCard?.action
+          ? `Gezogen: ${viewState.drawnCard.value} (${viewState.drawnCard.action}) – eigene Karte(n) ersetzen oder abwerfen.`
+          : `Gezogen: ${viewState.drawnCard?.value ?? ""} – eigene Karte(n) auswählen & ersetzen oder abwerfen.`;
+      } else if (viewState.turnStep === "after_discard") {
+        banner.textContent = `Wähle 1 oder mehrere gleiche eigene Karten aus, um sie durch die ${viewState.drawnCard?.value ?? ""} zu ersetzen.`;
+      } else if (viewState.turnStep === "action_peek") {
+        banner.textContent = "PEEK: Klicke jetzt eine deiner EIGENEN Karten an, um sie anzuschauen.";
+      } else if (viewState.turnStep === "action_spy") {
+        banner.textContent = "SPY: Klicke jetzt eine Karte eines GEGNERS an, um sie anzuschauen.";
+      } else if (viewState.turnStep === "action_swap_own") {
+        banner.textContent =
+          swapOwnIndex === null
+            ? "SWAP (1/2): Klicke zuerst eine deiner EIGENEN Karten an."
+            : "SWAP (2/2): Klicke jetzt die Karte eines GEGNERS an.";
+      }
+    } else {
+      banner.textContent = `${current?.name} ist dran.${caboNote}`;
+    }
   }
 
-  // Nachziehstapel
+  // Stapel (Highlight wenn dran & Schritt 'choose')
+  const canDraw = viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose";
+
   const deckEl = $("deck-pile");
+  deckEl.className = "card back" + (canDraw ? " clickable hint-target" : "");
   deckEl.innerHTML = `<img src="cards/back.jpg" alt="Nachziehen" /><span class="pile-count">${viewState.deckCount}</span>`;
   deckEl.onclick = () => {
-    if (viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose") {
-      sendAction({ type: "DRAW_DECK" });
-    }
+    if (canDraw) sendAction({ type: "DRAW_DECK" });
   };
 
-  // Ablage
   const discardEl = $("discard-pile");
   if (viewState.topDiscard) {
+    discardEl.className = "card face" + (canDraw ? " clickable hint-target" : "");
     discardEl.innerHTML = `<img src="cards/${viewState.topDiscard.value}.jpg" alt="Ablage ${viewState.topDiscard.value}" />`;
     discardEl.onclick = () => {
-      if (viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose") {
-        sendAction({ type: "DRAW_DISCARD" });
-      }
+      if (canDraw) sendAction({ type: "DRAW_DISCARD" });
     };
   } else {
+    discardEl.className = "card back";
     discardEl.innerHTML = "";
   }
 
@@ -638,6 +700,7 @@ function render() {
             revealValue: rev ? tempReveal.value : undefined,
             revealAction: rev ? tempReveal.action : undefined,
             clickable: canSpy || canSwap,
+            hint: canSpy || canSwap,
             onClick: () => {
               if (canSpy) sendAction({ type: "DO_SPY", targetId: p.id, index: idx });
               if (canSwap) {
@@ -662,12 +725,14 @@ function render() {
     const canPeekAction = isMyTurn && viewState.turnStep === "action_peek" && c;
     const canSelectReplace = isMyTurn && (viewState.turnStep === "after_deck" || viewState.turnStep === "after_discard") && c;
     const canSwapOwn = isMyTurn && viewState.turnStep === "action_swap_own" && c;
+    const shouldHint = isInitialPeek || canPeekAction || (canSwapOwn && swapOwnIndex === null);
 
     myArea.appendChild(
       renderCardEl(c, {
         revealValue: rev ? tempReveal.value : undefined,
         revealAction: rev ? tempReveal.action : undefined,
         clickable: isInitialPeek || canPeekAction || canSelectReplace || canSwapOwn,
+        hint: shouldHint,
         selected: selectedOwnIndices.has(idx) || swapOwnIndex === idx,
         onClick: () => {
           if (isInitialPeek) return sendAction({ type: "INITIAL_PEEK", index: idx });
@@ -701,7 +766,10 @@ function render() {
 
     if (viewState.turnStep === "after_deck" || viewState.turnStep === "after_discard") {
       const btnReplace = document.createElement("button");
-      btnReplace.textContent = `Ausgewählte ersetzen (${selectedOwnIndices.size})`;
+      btnReplace.textContent =
+        selectedOwnIndices.size > 0
+          ? `Ausgewählte Karte(n) ersetzen (${selectedOwnIndices.size})`
+          : "Erst eigene Karte(n) anklicken";
       btnReplace.disabled = selectedOwnIndices.size === 0;
       btnReplace.onclick = () => {
         sendAction({ type: "REPLACE_CARDS", indices: [...selectedOwnIndices] });
@@ -711,32 +779,40 @@ function render() {
     }
 
     if (viewState.turnStep === "after_deck") {
-      const btnDiscard = document.createElement("button");
-      btnDiscard.className = "secondary";
-      btnDiscard.textContent = "Abwerfen";
-      btnDiscard.onclick = () => {
-        selectedOwnIndices.clear();
-        sendAction({ type: "DISCARD_DRAWN" });
-      };
-      bar.appendChild(btnDiscard);
-
       if (viewState.drawnCard?.action) {
         const btnAct = document.createElement("button");
-        btnAct.textContent = `Aktion nutzen: ${viewState.drawnCard.action}`;
+        btnAct.className = "accent";
+        btnAct.textContent = `Abwerfen & ${getActionLabel(viewState.drawnCard.action)}`;
         btnAct.onclick = () => {
           selectedOwnIndices.clear();
           sendAction({ type: "START_ACTION" });
         };
         bar.appendChild(btnAct);
+      } else {
+        const btnDiscard = document.createElement("button");
+        btnDiscard.className = "secondary";
+        btnDiscard.textContent = "Abwerfen";
+        btnDiscard.onclick = () => {
+          selectedOwnIndices.clear();
+          sendAction({ type: "DISCARD_DRAWN" });
+        };
+        bar.appendChild(btnDiscard);
       }
     }
 
-    if (viewState.turnStep === "action_peek") {
-      bar.innerHTML = `<span class="hint">Klicke eine deiner eigenen Karten an, um sie anzuschauen.</span>`;
-    } else if (viewState.turnStep === "action_spy") {
-      bar.innerHTML = `<span class="hint">Klicke eine Karte eines Gegners an, um sie zu spionieren.</span>`;
-    } else if (viewState.turnStep === "action_swap_own") {
-      bar.innerHTML = `<span class="hint">${swapOwnIndex === null ? "1. Eigene Karte wählen." : "2. Karte eines Gegners zum Tauschen anklicken."}</span>`;
+    if (
+      viewState.turnStep === "action_peek" ||
+      viewState.turnStep === "action_spy" ||
+      viewState.turnStep === "action_swap_own"
+    ) {
+      const btnSkip = document.createElement("button");
+      btnSkip.className = "secondary";
+      btnSkip.textContent = "Aktion überspringen";
+      btnSkip.onclick = () => {
+        swapOwnIndex = null;
+        sendAction({ type: "SKIP_ACTION" });
+      };
+      bar.appendChild(btnSkip);
     }
   }
 
