@@ -20,12 +20,15 @@ h3 { margin: 8px 0 12px; }
   border-radius: 12px;
   max-width: 460px;
   margin: 0 auto;
+  overflow: hidden;
 }
 .lobby-cover {
   display: block;
   width: 100%;
-  max-width: 240px;
+  max-width: 220px;
+  max-height: 260px;
   height: auto;
+  object-fit: contain;
   margin: 0 auto 16px;
   border-radius: 12px;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
