@@ -273,9 +273,9 @@ function finishRound() {
   state.phase = "round_end";
   const sums = state.players.map((p) => {
     const active = p.cards.filter(Boolean);
-    const sum = active.reduce((acc, c) => acc + c.value, 0);
-    const count12 = active.filter((c) => c.value === 12).length;
-    const count13 = active.filter((c) => c.value === 13).length;
+    const sum = active.reduce((acc, c) => acc + Number(c.value || 0), 0);
+    const count12 = active.filter((c) => Number(c.value) === 12).length;
+    const count13 = active.filter((c) => Number(c.value) === 13).length;
     return { player: p, sum, kamikaze: count12 >= 2 && count13 >= 2 };
   });
 
@@ -407,7 +407,7 @@ function processAction(playerId, action) {
     return;
   }
 
-  // Gezogene Karte abwerfen (bei Aktionskarte automatisch Aktion starten!)
+  // Gezogene Karte abwerfen (bei Aktionskarte automatisch Aktion starten)
   if (action.type === "DISCARD_DRAWN" && state.turnStep === "after_deck" && state.drawnCard) {
     const dropped = state.drawnCard;
     state.discard.push(dropped);
@@ -602,7 +602,6 @@ function render() {
   const banner = $("turn-banner");
   const myAreaBox = document.querySelector(".my-area");
 
-  // Statuszeile mit klaren Schritt-Hinweisen
   banner.classList.remove("my-turn");
   myAreaBox.classList.remove("active-turn");
 
@@ -624,7 +623,7 @@ function render() {
       banner.classList.add("my-turn");
       myAreaBox.classList.add("active-turn");
       if (viewState.turnStep === "choose") {
-        banner.textContent = `Du bist dran: Ziehe vom Stapel, nimm die Ablage oder sag CABO.${caboNote}`;
+        banner.textContent = `Du bist dran! Entweder eine Karte ziehen oder CABO ansagen.${caboNote}`;
       } else if (viewState.turnStep === "after_deck") {
         banner.textContent = viewState.drawnCard?.action
           ? `Gezogen: ${viewState.drawnCard.value} (${viewState.drawnCard.action}) – eigene Karte(n) ersetzen oder abwerfen.`
@@ -646,7 +645,7 @@ function render() {
     }
   }
 
-  // Stapel (Highlight wenn dran & Schritt 'choose')
+  // Stapel
   const canDraw = viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose";
 
   const deckEl = $("deck-pile");
@@ -756,12 +755,19 @@ function render() {
   const bar = $("action-bar");
   bar.innerHTML = "";
   if (viewState.phase === "playing" && isMyTurn) {
-    if (viewState.turnStep === "choose" && !viewState.caboCallerId) {
-      const btnCabo = document.createElement("button");
-      btnCabo.className = "danger";
-      btnCabo.textContent = "CABO ansagen!";
-      btnCabo.onclick = () => sendAction({ type: "CALL_CABO" });
-      bar.appendChild(btnCabo);
+    if (viewState.turnStep === "choose") {
+      const hint = document.createElement("div");
+      hint.className = "choice-hint";
+      hint.innerHTML = `<strong>Entweder</strong> vom linken Stapel (<em>Nachziehen</em>) <strong>oder</strong> die offene Karte (<em>Ablage</em>) nehmen:`;
+      bar.appendChild(hint);
+
+      if (!viewState.caboCallerId) {
+        const btnCabo = document.createElement("button");
+        btnCabo.className = "danger";
+        btnCabo.textContent = "CABO ansagen!";
+        btnCabo.onclick = () => sendAction({ type: "CALL_CABO" });
+        bar.appendChild(btnCabo);
+      }
     }
 
     if (viewState.turnStep === "after_deck" || viewState.turnStep === "after_discard") {
@@ -820,9 +826,16 @@ function render() {
   $("log-box").innerHTML = viewState.log.map((l) => `<div>• ${l}</div>`).join("");
   if (viewState.roundResult) {
     $("scoreboard").innerHTML =
-      "<strong>Rundenwertung:</strong> " +
-      viewState.roundResult.sums.map((s) => `${s.name}: Summe ${s.sum} (+${s.added} Pkt.)`).join(" | ");
+      "<strong>Rundenwertung:</strong><br>" +
+      viewState.roundResult.sums
+        .map((s) => {
+          const p = viewState.players.find((pl) => pl.id === s.id);
+          return `• ${s.name}: Karten-Summe <strong>${s.sum}</strong> (+${s.added} Pkt.) → Gesamt: <strong>${p ? p.score : 0} Pkt.</strong>`;
+        })
+        .join("<br>");
   } else {
-    $("scoreboard").innerHTML = "";
+    $("scoreboard").innerHTML =
+      "<strong>Gesamtstand:</strong> " +
+      viewState.players.map((p) => `${p.name}: ${p.score} Pkt.`).join(" | ");
   }
 }
