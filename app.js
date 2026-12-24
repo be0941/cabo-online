@@ -300,8 +300,9 @@ function finishRound() {
       winners = tied;
     }
 
+    // Alle Spieler nehmen ihre tatsächliche Kartensumme mit (kein Nullen für den Gewinner)
     sums.forEach((s) => {
-      let pts = winners.includes(s.player.id) ? 0 : s.sum;
+      let pts = s.sum;
       if (state.caboCallerId === s.player.id && !winners.includes(s.player.id)) {
         pts += 5;
       }
