@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CABO Online</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+  <div class="container">
+    <h1>CABO Online</h1>
+
+    <!-- LOBBY -->
+    <section id="lobby-view" class="panel">
+      <div class="row">
+        <input id="player-name" type="text" placeholder="Dein Name" maxlength="16" />
+      </div>
+      <div class="row">
+        <button id="btn-create">Neuen Raum erstellen (Host)</button>
+      </div>
+      <div class="row join-row">
+        <input id="room-code-input" type="text" placeholder="Raum-Code (z. B. AB12)" maxlength="6" />
+        <button id="btn-join">Beitreten</button>
+      </div>
+
+      <div id="lobby-status" class="status"></div>
+
+      <div id="room-info" class="hidden">
+        <p>Raum-Code: <strong id="display-room-code"></strong></p>
+        <p class="hint">Teile diesen Code oder den Link mit deinen Freunden:</p>
+        <div class="row">
+          <input id="share-link" type="text" readonly />
+          <button id="btn-copy">Kopieren</button>
+        </div>
+        <h3>Spieler im Raum</h3>
+        <ul id="player-list"></ul>
+        <button id="btn-start" class="hidden">Spiel starten</button>
+      </div>
+    </section>
+
+    <!-- SPIELTISCH -->
+    <section id="game-view" class="hidden">
+      <div class="topbar">
+        <div id="turn-banner" class="status"></div>
+        <button id="btn-next-round" class="hidden">Nächste Runde</button>
+      </div>
+
+      <!-- Gegner -->
+      <div id="opponents-area" class="opponents"></div>
+
+      <!-- Stapel -->
+      <div class="piles">
+        <div class="pile-box">
+          <div id="deck-pile" class="card back clickable">
+            <span>Nachziehen</span>
+            <small id="deck-count">0</small>
+          </div>
+        </div>
+        <div class="pile-box">
+          <div id="discard-pile" class="card face clickable"></div>
+          <small>Ablage</small>
+        </div>
+        <div class="pile-box drawn-box" id="drawn-area">
+          <div id="drawn-card" class="card face"></div>
+          <small>Gezogen</small>
+        </div>
+      </div>
+
+      <!-- Aktionsleiste -->
+      <div id="action-bar" class="action-bar"></div>
+
+      <!-- Eigene Auslage -->
+      <div class="my-area">
+        <h3>Deine Karten (<span id="my-score-label">0</span> Pkt.)</h3>
+        <div id="my-cards" class="card-row"></div>
+      </div>
+
+      <!-- Protokoll / Wertung -->
+      <div id="log-box" class="log-box"></div>
+      <div id="scoreboard" class="scoreboard"></div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
