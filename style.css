@@ -21,6 +21,15 @@ h3 { margin: 8px 0 12px; }
   max-width: 460px;
   margin: 0 auto;
 }
+.lobby-cover {
+  display: block;
+  width: 100%;
+  max-width: 240px;
+  height: auto;
+  margin: 0 auto 16px;
+  border-radius: 12px;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
 .row { display: flex; gap: 8px; margin-bottom: 10px; }
 input {
   flex: 1;
