@@ -78,7 +78,7 @@ $("btn-create").onclick = () => {
       deck: [],
       discard: [],
       turnIndex: 0,
-      turnStep: "choose", // choose | after_deck | after_discard | action_peek | action_spy | action_swap_own | action_swap_other
+      turnStep: "choose", // choose | after_deck | after_discard | action_peek | action_spy | action_swap_own
       drawnCard: null,
       caboCallerId: null,
       turnsLeftAfterCabo: null,
@@ -468,7 +468,7 @@ function processAction(playerId, action) {
   }
 
   // Aktion: Swap
-  if (action.type === "DO_SWAP" && (state.turnStep === "action_swap_own" || state.turnStep === "action_swap_other")) {
+  if (action.type === "DO_SWAP" && state.turnStep === "action_swap_own") {
     const target = state.players.find((p) => p.id === action.targetId);
     if (!target || target.id === playerId) return;
     if (!player.cards[action.ownIndex] || !target.cards[action.targetIndex]) return;
@@ -524,7 +524,7 @@ function broadcastState() {
 }
 
 // =========================================
-// UI RENDERN
+// UI RENDERN (mit Kartenbildern)
 // =========================================
 function renderCardEl(card, opts = {}) {
   const el = document.createElement("div");
@@ -535,13 +535,14 @@ function renderCardEl(card, opts = {}) {
   const revealed = opts.revealValue !== undefined;
   const isFace = !card.hidden || revealed;
   el.className = `card ${isFace ? "face" : "back"}${opts.small ? " small" : ""}${opts.clickable ? " clickable" : ""}${opts.selected ? " selected" : ""}`;
+
   if (isFace) {
     const val = revealed ? opts.revealValue : card.value;
-    const act = revealed ? opts.revealAction : card.action;
-    el.innerHTML = `<span>${val}</span>${act && !opts.small ? `<span class="action-tag">${act}</span>` : ""}`;
+    el.innerHTML = `<img src="cards/${val}.jpg" alt="Karte ${val}" />`;
   } else {
-    el.textContent = "?";
+    el.innerHTML = `<img src="cards/back.jpg" alt="Verdeckte Karte" />`;
   }
+
   if (opts.onClick) el.onclick = opts.onClick;
   return el;
 }
@@ -583,31 +584,37 @@ function render() {
     $("btn-next-round").classList.add("hidden");
   }
 
-  // Stapel
-  $("deck-count").textContent = viewState.deckCount;
-  $("deck-pile").onclick = () => {
+  // Nachziehstapel
+  const deckEl = $("deck-pile");
+  deckEl.innerHTML = `<img src="cards/back.jpg" alt="Nachziehen" /><span class="pile-count">${viewState.deckCount}</span>`;
+  deckEl.onclick = () => {
     if (viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose") {
       sendAction({ type: "DRAW_DECK" });
     }
   };
+
+  // Ablage
   const discardEl = $("discard-pile");
   if (viewState.topDiscard) {
-    discardEl.innerHTML = `<span>${viewState.topDiscard.value}</span>${viewState.topDiscard.action ? `<span class="action-tag">${viewState.topDiscard.action}</span>` : ""}`;
+    discardEl.innerHTML = `<img src="cards/${viewState.topDiscard.value}.jpg" alt="Ablage ${viewState.topDiscard.value}" />`;
     discardEl.onclick = () => {
       if (viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose") {
         sendAction({ type: "DRAW_DISCARD" });
       }
     };
+  } else {
+    discardEl.innerHTML = "";
   }
 
+  // Gezogene Karte
   const drawnArea = $("drawn-area");
   const drawnCardEl = $("drawn-card");
   if (viewState.drawnCard) {
     drawnArea.classList.remove("empty");
-    drawnCardEl.innerHTML = `<span>${viewState.drawnCard.value}</span>${viewState.drawnCard.action ? `<span class="action-tag">${viewState.drawnCard.action}</span>` : ""}`;
+    drawnCardEl.innerHTML = `<img src="cards/${viewState.drawnCard.value}.jpg" alt="Gezogen ${viewState.drawnCard.value}" />`;
   } else {
     drawnArea.classList.add("empty");
-    drawnCardEl.innerHTML = "?";
+    drawnCardEl.innerHTML = `<img src="cards/back.jpg" alt="Keine Karte" />`;
   }
 
   // Gegner
