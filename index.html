@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CABO Online</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=2" />
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
@@ -13,7 +13,12 @@
 
     <!-- LOBBY -->
     <section id="lobby-view" class="panel">
-      <img src="cards/cabo_box.jpg" alt="CABO Spielbox" class="lobby-cover" />
+      <img
+        src="cards/cabo_box.jpg"
+        alt="CABO Spielbox"
+        class="lobby-cover"
+        style="max-width: 220px; max-height: 260px; width: 100%; height: auto; display: block; margin: 0 auto 16px; object-fit: contain;"
+      />
       <div class="row">
         <input id="player-name" type="text" placeholder="Dein Name" maxlength="16" />
       </div>
