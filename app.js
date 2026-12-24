@@ -1,0 +1,745 @@
+// =========================================
+// HILFSFUNKTIONEN & REGELN
+// =========================================
+function getCardAction(value) {
+  if (value === 7 || value === 8) return "Peek";
+  if (value === 9 || value === 10) return "Spy";
+  if (value === 11 || value === 12) return "Swap";
+  return null;
+}
+
+function createDeck() {
+  const deck = [];
+  let id = 1;
+  for (let v = 1; v <= 12; v++) {
+    for (let i = 0; i < 4; i++) deck.push({ id: id++, value: v, action: getCardAction(v) });
+  }
+  for (let i = 0; i < 2; i++) deck.push({ id: id++, value: 0, action: null });
+  for (let i = 0; i < 2; i++) deck.push({ id: id++, value: 13, action: null });
+  return shuffle(deck);
+}
+
+function shuffle(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function makeRoomCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let s = "";
+  for (let i = 0; i < 4; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  return s;
+}
+
+// =========================================
+// GLOBALE VARIABLEN (Netzwerk & UI)
+// =========================================
+let peer = null;
+let isHost = false;
+let myId = null;
+let roomCode = null;
+let hostConn = null;          // für Clients
+const clientConns = {};       // für Host: peerId -> DataConnection
+
+let state = null;             // nur auf Host die echte Wahrheit
+let viewState = null;         // bereinigte Ansicht für diesen Client
+
+// Lokale UI-Auswahl
+let selectedOwnIndices = new Set();
+let swapOwnIndex = null;
+let tempReveal = null;        // { targetId, index, value, action, timer }
+
+const $ = (id) => document.getElementById(id);
+
+// Raum-Link aus URL übernehmen
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.get("room")) {
+  $("room-code-input").value = urlParams.get("room").toUpperCase();
+}
+
+// =========================================
+// LOBBY-EVENTS
+// =========================================
+$("btn-create").onclick = () => {
+  const name = $("player-name").value.trim() || "Host";
+  roomCode = makeRoomCode();
+  isHost = true;
+  peer = new Peer("cabo-" + roomCode);
+
+  peer.on("open", (id) => {
+    myId = id;
+    state = {
+      phase: "lobby",
+      players: [{ id: myId, name, score: 0, cards: [], peeked: [] }],
+      deck: [],
+      discard: [],
+      turnIndex: 0,
+      turnStep: "choose", // choose | after_deck | after_discard | action_peek | action_spy | action_swap_own | action_swap_other
+      drawnCard: null,
+      caboCallerId: null,
+      turnsLeftAfterCabo: null,
+      roundNumber: 0,
+      lastStarterId: null,
+      log: [],
+      roundResult: null,
+      gameOver: false,
+    };
+    showRoomUI();
+    broadcastState();
+  });
+
+  peer.on("connection", (conn) => {
+    conn.on("data", (msg) => handleHostMessage(conn, msg));
+    conn.on("close", () => {
+      delete clientConns[conn.peer];
+    });
+  });
+
+  peer.on("error", (err) => {
+    $("lobby-status").textContent = "Fehler: " + err.type + " (evtl. Raum-Code schon belegt – nochmal klicken)";
+  });
+};
+
+$("btn-join").onclick = () => {
+  const name = $("player-name").value.trim() || "Spieler";
+  const code = $("room-code-input").value.trim().toUpperCase();
+  if (!code) return;
+
+  roomCode = code;
+  isHost = false;
+  peer = new Peer();
+
+  peer.on("open", (id) => {
+    myId = id;
+    hostConn = peer.connect("cabo-" + roomCode);
+    hostConn.on("open", () => {
+      hostConn.send({ type: "JOIN", name });
+      showRoomUI();
+    });
+    hostConn.on("data", (msg) => {
+      if (msg.type === "STATE") {
+        viewState = msg.state;
+        render();
+      } else if (msg.type === "REVEAL") {
+        showTempReveal(msg.targetId, msg.index, msg.value, msg.action);
+      }
+    });
+    hostConn.on("error", () => {
+      $("lobby-status").textContent = "Verbindung zum Raum fehlgeschlagen.";
+    });
+  });
+};
+
+$("btn-copy").onclick = () => {
+  navigator.clipboard?.writeText($("share-link").value);
+  $("btn-copy").textContent = "Kopiert!";
+  setTimeout(() => ($("btn-copy").textContent = "Kopieren"), 1500);
+};
+
+$("btn-start").onclick = () => sendAction({ type: "START_GAME" });
+$("btn-next-round").onclick = () => sendAction({ type: "NEXT_ROUND" });
+
+function showRoomUI() {
+  $("room-info").classList.remove("hidden");
+  $("display-room-code").textContent = roomCode;
+  const link = `${location.origin}${location.pathname}?room=${roomCode}`;
+  $("share-link").value = link;
+  $("lobby-status").textContent = isHost ? "Warte auf Mitspieler..." : "Mit Raum verbunden.";
+}
+
+function sendAction(action) {
+  if (isHost) {
+    processAction(myId, action);
+  } else if (hostConn) {
+    hostConn.send({ type: "ACTION", action });
+  }
+}
+
+function showTempReveal(targetId, index, value, action) {
+  if (tempReveal?.timer) clearTimeout(tempReveal.timer);
+  tempReveal = {
+    targetId,
+    index,
+    value,
+    action,
+    timer: setTimeout(() => {
+      tempReveal = null;
+      render();
+    }, 3000),
+  };
+  render();
+}
+
+// =========================================
+// HOST-LOGIK (SPIELREGELN)
+// =========================================
+function handleHostMessage(conn, msg) {
+  if (msg.type === "JOIN") {
+    if (state.phase !== "lobby") return;
+    clientConns[conn.peer] = conn;
+    if (!state.players.some((p) => p.id === conn.peer)) {
+      state.players.push({ id: conn.peer, name: msg.name.slice(0, 16), score: 0, cards: [], peeked: [] });
+    }
+    broadcastState();
+  } else if (msg.type === "ACTION") {
+    processAction(conn.peer, msg.action);
+  }
+}
+
+function addLog(text) {
+  state.log.unshift(text);
+  if (state.log.length > 6) state.log.pop();
+}
+
+function startRound() {
+  state.roundNumber++;
+  state.phase = "peek";
+  state.deck = createDeck();
+  state.discard = [state.deck.pop()];
+  state.drawnCard = null;
+  state.caboCallerId = null;
+  state.turnsLeftAfterCabo = null;
+  state.roundResult = null;
+  state.turnStep = "choose";
+
+  state.players.forEach((p) => {
+    p.cards = [state.deck.pop(), state.deck.pop(), state.deck.pop(), state.deck.pop()];
+    p.peeked = [];
+  });
+
+  if (state.roundNumber === 1) {
+    state.turnIndex = Math.floor(Math.random() * state.players.length);
+  } else {
+    const idx = state.players.findIndex((p) => p.id === state.lastStarterId);
+    state.turnIndex = idx >= 0 ? idx : 0;
+  }
+
+  addLog(`Runde ${state.roundNumber} gestartet. Schaut euch jeweils 2 eigene Karten an.`);
+  broadcastState();
+}
+
+function drawFromDeckEnsure() {
+  if (state.deck.length === 0 && state.discard.length > 1) {
+    const top = state.discard.pop();
+    state.deck = shuffle(state.discard);
+    state.discard = [top];
+    addLog("Nachziehstapel war leer – Ablage wurde neu gemischt.");
+  }
+  return state.deck.pop() || null;
+}
+
+function sendPrivateReveal(playerId, targetId, index, card) {
+  if (!card) return;
+  if (playerId === myId) {
+    showTempReveal(targetId, index, card.value, card.action);
+  } else {
+    clientConns[playerId]?.send({
+      type: "REVEAL",
+      targetId,
+      index,
+      value: card.value,
+      action: card.action,
+    });
+  }
+}
+
+function endTurn() {
+  state.drawnCard = null;
+  state.turnStep = "choose";
+
+  if (state.caboCallerId) {
+    state.turnsLeftAfterCabo--;
+    if (state.turnsLeftAfterCabo <= 0) {
+      finishRound();
+      return;
+    }
+  }
+  state.turnIndex = (state.turnIndex + 1) % state.players.length;
+  broadcastState();
+}
+
+function finishRound() {
+  state.phase = "round_end";
+  const sums = state.players.map((p) => {
+    const active = p.cards.filter(Boolean);
+    const sum = active.reduce((acc, c) => acc + c.value, 0);
+    const count12 = active.filter((c) => c.value === 12).length;
+    const count13 = active.filter((c) => c.value === 13).length;
+    return { player: p, sum, kamikaze: count12 >= 2 && count13 >= 2 };
+  });
+
+  const kamikazeWinner = sums.find((s) => s.kamikaze);
+  let winners = [];
+  const roundPoints = {};
+
+  if (kamikazeWinner) {
+    winners = [kamikazeWinner.player.id];
+    sums.forEach((s) => {
+      roundPoints[s.player.id] = s.player.id === kamikazeWinner.player.id ? 0 : 50;
+    });
+    addLog(`KAMIKAZE durch ${kamikazeWinner.player.name}! Alle anderen erhalten 50 Punkte.`);
+  } else {
+    const minSum = Math.min(...sums.map((s) => s.sum));
+    const tied = sums.filter((s) => s.sum === minSum).map((s) => s.player.id);
+    const callerWonTie = state.caboCallerId && tied.includes(state.caboCallerId);
+
+    if (callerWonTie) {
+      winners = [state.caboCallerId];
+    } else {
+      winners = tied;
+    }
+
+    sums.forEach((s) => {
+      let pts = winners.includes(s.player.id) ? 0 : s.sum;
+      if (state.caboCallerId === s.player.id && !winners.includes(s.player.id)) {
+        pts += 5;
+      }
+      roundPoints[s.player.id] = pts;
+    });
+  }
+
+  state.players.forEach((p) => {
+    p.score += roundPoints[p.id];
+    if (p.score === 100) {
+      p.score = 50;
+      addLog(`${p.name} trifft genau 100 Punkte → zurück auf 50!`);
+    }
+  });
+
+  // Startspieler nächste Runde
+  if (winners.length === 1) {
+    state.lastStarterId = winners[0];
+  } else {
+    const sorted = [...state.players].sort((a, b) => a.score - b.score);
+    state.lastStarterId = sorted[0].id;
+  }
+
+  state.roundResult = {
+    sums: sums.map((s) => ({ id: s.player.id, name: s.player.name, sum: s.sum, added: roundPoints[s.player.id] })),
+    winners,
+  };
+
+  if (state.players.some((p) => p.score >= 101)) {
+    state.gameOver = true;
+    const minScore = Math.min(...state.players.map((p) => p.score));
+    const overallWinners = state.players.filter((p) => p.score === minScore).map((p) => p.name);
+    addLog(`Spielende! Gewinner: ${overallWinners.join(", ")} (${minScore} Pkt.)`);
+  }
+
+  broadcastState();
+}
+
+function processAction(playerId, action) {
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player) return;
+
+  if (action.type === "START_GAME" && playerId === myId && state.players.length >= 2) {
+    state.players.forEach((p) => (p.score = 0));
+    state.roundNumber = 0;
+    state.gameOver = false;
+    startRound();
+    return;
+  }
+
+  if (action.type === "NEXT_ROUND" && playerId === myId && state.phase === "round_end" && !state.gameOver) {
+    startRound();
+    return;
+  }
+
+  // Start-Peek (jeder darf 2 eigene Karten anschauen)
+  if (state.phase === "peek" && action.type === "INITIAL_PEEK") {
+    const idx = action.index;
+    if (player.peeked.length < 2 && !player.peeked.includes(idx) && player.cards[idx]) {
+      player.peeked.push(idx);
+      sendPrivateReveal(playerId, playerId, idx, player.cards[idx]);
+      if (state.players.every((p) => p.peeked.length >= 2)) {
+        state.phase = "playing";
+        addLog(`Alle haben geschaut. ${state.players[state.turnIndex].name} beginnt!`);
+      }
+      broadcastState();
+    }
+    return;
+  }
+
+  if (state.phase !== "playing") return;
+  const current = state.players[state.turnIndex];
+  if (current.id !== playerId) return;
+
+  // Zugoption 1: Ablage ziehen
+  if (action.type === "DRAW_DISCARD" && state.turnStep === "choose") {
+    const card = state.discard.pop();
+    if (!card) return;
+    state.drawnCard = card;
+    state.turnStep = "after_discard";
+    addLog(`${player.name} nimmt eine ${card.value} von der Ablage.`);
+    broadcastState();
+    return;
+  }
+
+  // Zugoption 2: Nachziehstapel ziehen
+  if (action.type === "DRAW_DECK" && state.turnStep === "choose") {
+    const card = drawFromDeckEnsure();
+    if (!card) return;
+    state.drawnCard = card;
+    state.turnStep = "after_deck";
+    addLog(`${player.name} zieht eine Karte vom Nachziehstapel.`);
+    broadcastState();
+    return;
+  }
+
+  // Zugoption 3: CABO ansagen
+  if (action.type === "CALL_CABO" && state.turnStep === "choose" && !state.caboCallerId) {
+    state.caboCallerId = playerId;
+    state.turnsLeftAfterCabo = state.players.length - 1;
+    addLog(`${player.name} ruft CABO! Alle anderen haben noch 1 Zug.`);
+    state.turnIndex = (state.turnIndex + 1) % state.players.length;
+    broadcastState();
+    return;
+  }
+
+  // Gezogene Karte vom Nachziehstapel abwerfen
+  if (action.type === "DISCARD_DRAWN" && state.turnStep === "after_deck" && state.drawnCard) {
+    const dropped = state.drawnCard;
+    state.discard.push(dropped);
+    addLog(`${player.name} wirft eine ${dropped.value} ab.`);
+    endTurn();
+    return;
+  }
+
+  // Eigene Karte(n) ersetzen (1 oder mehrere gleiche)
+  if (action.type === "REPLACE_CARDS" && (state.turnStep === "after_deck" || state.turnStep === "after_discard")) {
+    const indices = (action.indices || []).filter((i) => player.cards[i] != null);
+    if (indices.length === 0 || !state.drawnCard) return;
+
+    const values = indices.map((i) => player.cards[i].value);
+    const allEqual = values.every((v) => v === values[0]);
+
+    if (indices.length > 1 && !allEqual) {
+      // Strafregel: nicht gleich -> aufgedeckt & wieder verdeckt, gezogene Karte abwerfen
+      state.discard.push(state.drawnCard);
+      addLog(`${player.name} versucht ${indices.length} Karten zu ersetzen – nicht gleich! Gezogene Karte abgeworfen.`);
+      endTurn();
+      return;
+    }
+
+    const removed = indices.map((i) => player.cards[i]);
+    state.discard.push(...removed);
+    player.cards[indices[0]] = state.drawnCard;
+    for (let k = 1; k < indices.length; k++) player.cards[indices[k]] = null;
+
+    addLog(`${player.name} ersetzt ${indices.length} Karte(n) (abgeworfen: ${removed.map((c) => c.value).join(", ")}).`);
+    endTurn();
+    return;
+  }
+
+  // Kartenaktion starten
+  if (action.type === "START_ACTION" && state.turnStep === "after_deck" && state.drawnCard?.action) {
+    const act = state.drawnCard.action;
+    state.discard.push(state.drawnCard);
+    state.drawnCard = null;
+    if (act === "Peek") state.turnStep = "action_peek";
+    if (act === "Spy") state.turnStep = "action_spy";
+    if (act === "Swap") state.turnStep = "action_swap_own";
+    addLog(`${player.name} nutzt die Aktion: ${act}.`);
+    broadcastState();
+    return;
+  }
+
+  // Aktion: Peek
+  if (action.type === "DO_PEEK" && state.turnStep === "action_peek") {
+    const card = player.cards[action.index];
+    if (!card) return;
+    sendPrivateReveal(playerId, playerId, action.index, card);
+    endTurn();
+    return;
+  }
+
+  // Aktion: Spy
+  if (action.type === "DO_SPY" && state.turnStep === "action_spy") {
+    const target = state.players.find((p) => p.id === action.targetId);
+    if (!target || target.id === playerId || !target.cards[action.index]) return;
+    sendPrivateReveal(playerId, target.id, action.index, target.cards[action.index]);
+    endTurn();
+    return;
+  }
+
+  // Aktion: Swap
+  if (action.type === "DO_SWAP" && (state.turnStep === "action_swap_own" || state.turnStep === "action_swap_other")) {
+    const target = state.players.find((p) => p.id === action.targetId);
+    if (!target || target.id === playerId) return;
+    if (!player.cards[action.ownIndex] || !target.cards[action.targetIndex]) return;
+
+    const tmp = player.cards[action.ownIndex];
+    player.cards[action.ownIndex] = target.cards[action.targetIndex];
+    target.cards[action.targetIndex] = tmp;
+    addLog(`${player.name} tauscht eine Karte mit ${target.name}.`);
+    endTurn();
+    return;
+  }
+}
+
+// =========================================
+// ZUSTAND AN ALLE SENDEN (gefiltert)
+// =========================================
+function buildViewFor(viewerId) {
+  const isEnd = state.phase === "round_end";
+  const isMyTurn = state.players[state.turnIndex]?.id === viewerId;
+
+  return {
+    phase: state.phase,
+    roundNumber: state.roundNumber,
+    deckCount: state.deck.length,
+    topDiscard: state.discard[state.discard.length - 1] || null,
+    turnPlayerId: state.players[state.turnIndex]?.id || null,
+    turnStep: state.turnStep,
+    caboCallerId: state.caboCallerId,
+    drawnCard: isMyTurn && state.drawnCard ? state.drawnCard : null,
+    hasDrawnCard: Boolean(state.drawnCard),
+    log: state.log,
+    roundResult: state.roundResult,
+    gameOver: state.gameOver,
+    players: state.players.map((p) => ({
+      id: p.id,
+      name: p.name,
+      score: p.score,
+      peekedCount: p.peeked.length,
+      cards: p.cards.map((c) => {
+        if (!c) return null;
+        return isEnd ? { value: c.value, action: c.action } : { hidden: true };
+      }),
+    })),
+  };
+}
+
+function broadcastState() {
+  viewState = buildViewFor(myId);
+  render();
+  Object.entries(clientConns).forEach(([peerId, conn]) => {
+    if (conn.open) conn.send({ type: "STATE", state: buildViewFor(peerId) });
+  });
+}
+
+// =========================================
+// UI RENDERN
+// =========================================
+function renderCardEl(card, opts = {}) {
+  const el = document.createElement("div");
+  if (!card) {
+    el.className = "card removed" + (opts.small ? " small" : "");
+    return el;
+  }
+  const revealed = opts.revealValue !== undefined;
+  const isFace = !card.hidden || revealed;
+  el.className = `card ${isFace ? "face" : "back"}${opts.small ? " small" : ""}${opts.clickable ? " clickable" : ""}${opts.selected ? " selected" : ""}`;
+  if (isFace) {
+    const val = revealed ? opts.revealValue : card.value;
+    const act = revealed ? opts.revealAction : card.action;
+    el.innerHTML = `<span>${val}</span>${act && !opts.small ? `<span class="action-tag">${act}</span>` : ""}`;
+  } else {
+    el.textContent = "?";
+  }
+  if (opts.onClick) el.onclick = opts.onClick;
+  return el;
+}
+
+function render() {
+  if (!viewState) return;
+
+  if (viewState.phase === "lobby") {
+    $("lobby-view").classList.remove("hidden");
+    $("game-view").classList.add("hidden");
+    $("player-list").innerHTML = viewState.players.map((p) => `<li>${p.name}</li>`).join("");
+    if (isHost && viewState.players.length >= 2) {
+      $("btn-start").classList.remove("hidden");
+    } else {
+      $("btn-start").classList.add("hidden");
+    }
+    return;
+  }
+
+  $("lobby-view").classList.add("hidden");
+  $("game-view").classList.remove("hidden");
+
+  const me = viewState.players.find((p) => p.id === myId);
+  const current = viewState.players.find((p) => p.id === viewState.turnPlayerId);
+  const isMyTurn = current?.id === myId;
+
+  // Statuszeile
+  if (viewState.phase === "peek") {
+    $("turn-banner").textContent =
+      me.peekedCount < 2
+        ? `Runde ${viewState.roundNumber}: Klicke ${2 - me.peekedCount} eigene Karte(n) zum Anschauen an.`
+        : "Warte, bis alle 2 Karten angeschaut haben...";
+  } else if (viewState.phase === "round_end") {
+    $("turn-banner").textContent = viewState.gameOver ? "Spiel beendet!" : `Runde ${viewState.roundNumber} beendet!`;
+    $("btn-next-round").classList.toggle("hidden", !isHost || viewState.gameOver);
+  } else {
+    const caboNote = viewState.caboCallerId ? " (CABO wurde angesagt!)" : "";
+    $("turn-banner").textContent = (isMyTurn ? "Du bist dran!" : `${current?.name} ist dran.`) + caboNote;
+    $("btn-next-round").classList.add("hidden");
+  }
+
+  // Stapel
+  $("deck-count").textContent = viewState.deckCount;
+  $("deck-pile").onclick = () => {
+    if (viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose") {
+      sendAction({ type: "DRAW_DECK" });
+    }
+  };
+  const discardEl = $("discard-pile");
+  if (viewState.topDiscard) {
+    discardEl.innerHTML = `<span>${viewState.topDiscard.value}</span>${viewState.topDiscard.action ? `<span class="action-tag">${viewState.topDiscard.action}</span>` : ""}`;
+    discardEl.onclick = () => {
+      if (viewState.phase === "playing" && isMyTurn && viewState.turnStep === "choose") {
+        sendAction({ type: "DRAW_DISCARD" });
+      }
+    };
+  }
+
+  const drawnArea = $("drawn-area");
+  const drawnCardEl = $("drawn-card");
+  if (viewState.drawnCard) {
+    drawnArea.classList.remove("empty");
+    drawnCardEl.innerHTML = `<span>${viewState.drawnCard.value}</span>${viewState.drawnCard.action ? `<span class="action-tag">${viewState.drawnCard.action}</span>` : ""}`;
+  } else {
+    drawnArea.classList.add("empty");
+    drawnCardEl.innerHTML = "?";
+  }
+
+  // Gegner
+  const oppArea = $("opponents-area");
+  oppArea.innerHTML = "";
+  viewState.players
+    .filter((p) => p.id !== myId)
+    .forEach((p) => {
+      const box = document.createElement("div");
+      box.className = "opponent-box" + (p.id === viewState.turnPlayerId && viewState.phase === "playing" ? " active-turn" : "");
+      box.innerHTML = `<div class="opponent-name">${p.name} (${p.score} Pkt.)</div>`;
+      const row = document.createElement("div");
+      row.className = "card-row";
+      p.cards.forEach((c, idx) => {
+        const rev = tempReveal && tempReveal.targetId === p.id && tempReveal.index === idx;
+        const canSpy = isMyTurn && viewState.turnStep === "action_spy" && c;
+        const canSwap = isMyTurn && viewState.turnStep === "action_swap_own" && swapOwnIndex !== null && c;
+        row.appendChild(
+          renderCardEl(c, {
+            small: true,
+            revealValue: rev ? tempReveal.value : undefined,
+            revealAction: rev ? tempReveal.action : undefined,
+            clickable: canSpy || canSwap,
+            onClick: () => {
+              if (canSpy) sendAction({ type: "DO_SPY", targetId: p.id, index: idx });
+              if (canSwap) {
+                sendAction({ type: "DO_SWAP", ownIndex: swapOwnIndex, targetId: p.id, targetIndex: idx });
+                swapOwnIndex = null;
+              }
+            },
+          })
+        );
+      });
+      box.appendChild(row);
+      oppArea.appendChild(box);
+    });
+
+  // Eigene Karten
+  $("my-score-label").textContent = me.score;
+  const myArea = $("my-cards");
+  myArea.innerHTML = "";
+  me.cards.forEach((c, idx) => {
+    const rev = tempReveal && tempReveal.targetId === myId && tempReveal.index === idx;
+    const isInitialPeek = viewState.phase === "peek" && me.peekedCount < 2 && c;
+    const canPeekAction = isMyTurn && viewState.turnStep === "action_peek" && c;
+    const canSelectReplace = isMyTurn && (viewState.turnStep === "after_deck" || viewState.turnStep === "after_discard") && c;
+    const canSwapOwn = isMyTurn && viewState.turnStep === "action_swap_own" && c;
+
+    myArea.appendChild(
+      renderCardEl(c, {
+        revealValue: rev ? tempReveal.value : undefined,
+        revealAction: rev ? tempReveal.action : undefined,
+        clickable: isInitialPeek || canPeekAction || canSelectReplace || canSwapOwn,
+        selected: selectedOwnIndices.has(idx) || swapOwnIndex === idx,
+        onClick: () => {
+          if (isInitialPeek) return sendAction({ type: "INITIAL_PEEK", index: idx });
+          if (canPeekAction) return sendAction({ type: "DO_PEEK", index: idx });
+          if (canSwapOwn) {
+            swapOwnIndex = idx;
+            render();
+            return;
+          }
+          if (canSelectReplace) {
+            if (selectedOwnIndices.has(idx)) selectedOwnIndices.delete(idx);
+            else selectedOwnIndices.add(idx);
+            render();
+          }
+        },
+      })
+    );
+  });
+
+  // Aktionsleiste
+  const bar = $("action-bar");
+  bar.innerHTML = "";
+  if (viewState.phase === "playing" && isMyTurn) {
+    if (viewState.turnStep === "choose" && !viewState.caboCallerId) {
+      const btnCabo = document.createElement("button");
+      btnCabo.className = "danger";
+      btnCabo.textContent = "CABO ansagen!";
+      btnCabo.onclick = () => sendAction({ type: "CALL_CABO" });
+      bar.appendChild(btnCabo);
+    }
+
+    if (viewState.turnStep === "after_deck" || viewState.turnStep === "after_discard") {
+      const btnReplace = document.createElement("button");
+      btnReplace.textContent = `Ausgewählte ersetzen (${selectedOwnIndices.size})`;
+      btnReplace.disabled = selectedOwnIndices.size === 0;
+      btnReplace.onclick = () => {
+        sendAction({ type: "REPLACE_CARDS", indices: [...selectedOwnIndices] });
+        selectedOwnIndices.clear();
+      };
+      bar.appendChild(btnReplace);
+    }
+
+    if (viewState.turnStep === "after_deck") {
+      const btnDiscard = document.createElement("button");
+      btnDiscard.className = "secondary";
+      btnDiscard.textContent = "Abwerfen";
+      btnDiscard.onclick = () => {
+        selectedOwnIndices.clear();
+        sendAction({ type: "DISCARD_DRAWN" });
+      };
+      bar.appendChild(btnDiscard);
+
+      if (viewState.drawnCard?.action) {
+        const btnAct = document.createElement("button");
+        btnAct.textContent = `Aktion nutzen: ${viewState.drawnCard.action}`;
+        btnAct.onclick = () => {
+          selectedOwnIndices.clear();
+          sendAction({ type: "START_ACTION" });
+        };
+        bar.appendChild(btnAct);
+      }
+    }
+
+    if (viewState.turnStep === "action_peek") {
+      bar.innerHTML = `<span class="hint">Klicke eine deiner eigenen Karten an, um sie anzuschauen.</span>`;
+    } else if (viewState.turnStep === "action_spy") {
+      bar.innerHTML = `<span class="hint">Klicke eine Karte eines Gegners an, um sie zu spionieren.</span>`;
+    } else if (viewState.turnStep === "action_swap_own") {
+      bar.innerHTML = `<span class="hint">${swapOwnIndex === null ? "1. Eigene Karte wählen." : "2. Karte eines Gegners zum Tauschen anklicken."}</span>`;
+    }
+  }
+
+  // Log & Scoreboard
+  $("log-box").innerHTML = viewState.log.map((l) => `<div>• ${l}</div>`).join("");
+  if (viewState.roundResult) {
+    $("scoreboard").innerHTML =
+      "<strong>Rundenwertung:</strong> " +
+      viewState.roundResult.sums.map((s) => `${s.name}: Summe ${s.sum} (+${s.added} Pkt.)`).join(" | ");
+  } else {
+    $("scoreboard").innerHTML = "";
+  }
+}
