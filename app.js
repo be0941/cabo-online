@@ -42,6 +42,16 @@ function makeRoomCode() {
   return s;
 }
 
+function formatPeerError(err) {
+  const type = err?.type || "unbekannt";
+  if (type === "unavailable-id") return "Dieser Raum-Code ist schon belegt – bitte nochmal auf Erstellen klicken.";
+  if (type === "peer-unavailable") return "Raum nicht gefunden. Prüfe den Code oder ob der Host die Seite noch offen hat.";
+  if (type === "network") return "Verbindung zum PeerJS-Server unterbrochen (network). Seite ggf. neu laden oder WLAN/Mobilfunk prüfen.";
+  if (type === "server-error") return "Der PeerJS-Server ist gerade nicht erreichbar.";
+  if (type === "browser-incompatible") return "Dieser Browser unterstützt WebRTC nicht.";
+  return `Verbindungsfehler: ${type}`;
+}
+
 // =========================================
 // GLOBALE VARIABLEN (Netzwerk & UI)
 // =========================================
@@ -62,10 +72,27 @@ let tempReveal = null;        // { targetId, index, value, action, timer }
 
 const $ = (id) => document.getElementById(id);
 
+function resetPeer() {
+  if (hostConn) {
+    try { hostConn.close(); } catch (_) {}
+    hostConn = null;
+  }
+  if (peer) {
+    try { peer.destroy(); } catch (_) {}
+    peer = null;
+  }
+}
+
+function setLobbyBusy(busy) {
+  $("btn-create").disabled = busy;
+  $("btn-join").disabled = busy;
+}
+
 // Raum-Link aus URL übernehmen
 const urlParams = new URLSearchParams(window.location.search);
 if (urlParams.get("room")) {
   $("room-code-input").value = urlParams.get("room").toUpperCase();
+  $("lobby-status").textContent = "Raum-Code aus Link übernommen. Gib deinen Namen ein und tippe auf Beitreten.";
 }
 
 // =========================================
@@ -73,19 +100,25 @@ if (urlParams.get("room")) {
 // =========================================
 $("btn-create").onclick = () => {
   const name = $("player-name").value.trim() || "Host";
+  resetPeer();
+  setLobbyBusy(true);
+
   roomCode = makeRoomCode();
   isHost = true;
+  $("lobby-status").textContent = "Erstelle Raum …";
+
   peer = new Peer("cabo-" + roomCode);
 
   peer.on("open", (id) => {
     myId = id;
+    setLobbyBusy(false);
     state = {
       phase: "lobby",
       players: [{ id: myId, name, score: 0, cards: [], peeked: [] }],
       deck: [],
       discard: [],
       turnIndex: 0,
-      turnStep: "choose", // choose | after_deck | after_discard | action_peek | action_spy | action_swap_own
+      turnStep: "choose",
       drawnCard: null,
       caboCallerId: null,
       turnsLeftAfterCabo: null,
@@ -106,27 +139,54 @@ $("btn-create").onclick = () => {
     });
   });
 
+  peer.on("disconnected", () => {
+    $("lobby-status").textContent = "Verbindung kurz weg – versuche Reconnect …";
+    try { peer.reconnect(); } catch (_) {}
+  });
+
   peer.on("error", (err) => {
-    $("lobby-status").textContent = "Fehler: " + err.type + " (evtl. Raum-Code schon belegt – nochmal klicken)";
+    setLobbyBusy(false);
+    $("lobby-status").textContent = formatPeerError(err);
   });
 };
 
 $("btn-join").onclick = () => {
   const name = $("player-name").value.trim() || "Spieler";
   const code = $("room-code-input").value.trim().toUpperCase();
-  if (!code) return;
+  if (!code) {
+    $("lobby-status").textContent = "Bitte zuerst einen Raum-Code eingeben.";
+    return;
+  }
 
+  resetPeer();
+  setLobbyBusy(true);
   roomCode = code;
   isHost = false;
+  $("lobby-status").textContent = `Verbinde mit Server für Raum ${roomCode} …`;
+
   peer = new Peer();
+
+  let opened = false;
+  const connectTimeout = setTimeout(() => {
+    if (!opened) {
+      setLobbyBusy(false);
+      $("lobby-status").textContent = "Zeitüberschreitung beim Verbinden. Bitte nochmal versuchen.";
+    }
+  }, 10000);
 
   peer.on("open", (id) => {
     myId = id;
-    hostConn = peer.connect("cabo-" + roomCode);
+    $("lobby-status").textContent = `Verbunden! Trete Raum ${roomCode} bei …`;
+    hostConn = peer.connect("cabo-" + roomCode, { reliable: true });
+
     hostConn.on("open", () => {
+      opened = true;
+      clearTimeout(connectTimeout);
+      setLobbyBusy(false);
       hostConn.send({ type: "JOIN", name });
       showRoomUI();
     });
+
     hostConn.on("data", (msg) => {
       if (msg.type === "STATE") {
         viewState = msg.state;
@@ -135,9 +195,27 @@ $("btn-join").onclick = () => {
         showTempReveal(msg.targetId, msg.index, msg.value, msg.action);
       }
     });
-    hostConn.on("error", () => {
-      $("lobby-status").textContent = "Verbindung zum Raum fehlgeschlagen.";
+
+    hostConn.on("close", () => {
+      $("lobby-status").textContent = "Verbindung zum Host wurde getrennt.";
     });
+
+    hostConn.on("error", (err) => {
+      clearTimeout(connectTimeout);
+      setLobbyBusy(false);
+      $("lobby-status").textContent = formatPeerError(err);
+    });
+  });
+
+  peer.on("disconnected", () => {
+    $("lobby-status").textContent = "Verbindung kurz weg – versuche Reconnect …";
+    try { peer.reconnect(); } catch (_) {}
+  });
+
+  peer.on("error", (err) => {
+    clearTimeout(connectTimeout);
+    setLobbyBusy(false);
+    $("lobby-status").textContent = formatPeerError(err);
   });
 };
 
@@ -155,14 +233,16 @@ function showRoomUI() {
   $("display-room-code").textContent = roomCode;
   const link = `${location.origin}${location.pathname}?room=${roomCode}`;
   $("share-link").value = link;
-  $("lobby-status").textContent = isHost ? "Warte auf Mitspieler..." : "Mit Raum verbunden.";
+  $("lobby-status").textContent = isHost ? "Warte auf Mitspieler …" : "Mit Raum verbunden! Warte auf Spielstart …";
 }
 
 function sendAction(action) {
   if (isHost) {
     processAction(myId, action);
-  } else if (hostConn) {
+  } else if (hostConn && hostConn.open) {
     hostConn.send({ type: "ACTION", action });
+  } else {
+    $("turn-banner").textContent = "Keine Verbindung zum Host.";
   }
 }
 
